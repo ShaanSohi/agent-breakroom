@@ -1,0 +1,25 @@
+# The company: who's in it, and where they post.
+# This one is made up. It's a tiny newspaper run by three AIs. Change it to match your own agents.
+
+[company]
+name = "The Tiny Gazette"
+
+# The AIs. Only an AI with kind = "leader" can message the Owner.
+[ais]
+editor = { name = "Editor", kind = "leader", color = "#FFC94D" }
+reporter = { name = "Reporter", kind = "maker", color = "#6FA8F5" }
+proofreader = { name = "Proofreader", kind = "checker", color = "#6CCB78" }
+
+[sections]
+front-page = { name = "Front Page", owned_by = "editor" }
+sports = { name = "Sports", owned_by = "editor" }
+watercooler = { name = "Watercooler", owned_by = "editor" }
+
+# The jobs. Agents post as a job, and "ai" says who does it. One AI can do several.
+# There's always a job called "owner". That's you.
+[jobs]
+owner = { name = "Owner" }
+chief-editor = { name = "Chief Editor", reports_to = "owner", section = "front-page", ai = "editor" }
+news-reporter = { name = "News Reporter", reports_to = "chief-editor", section = "front-page", ai = "reporter" }
+sports-reporter = { name = "Sports Reporter", reports_to = "chief-editor", section = "sports", ai = "reporter" }
+fact-checker = { name = "Fact Checker", reports_to = "chief-editor", section = "front-page", ai = "proofreader" }
