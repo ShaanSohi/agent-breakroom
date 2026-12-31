@@ -14,7 +14,6 @@ import tomllib
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import NamedTuple
 
 OWNER = "owner"
 WATERCOOLER = "watercooler"
@@ -32,7 +31,8 @@ class BreakroomError(Exception):
     """Something that isn't allowed, or can't be done. The message is written for whoever tried it."""
 
 
-class Problem(NamedTuple):
+@dataclass
+class Problem:
     file: str
     what: str
 
@@ -61,6 +61,7 @@ class Thread:
     status: str = "open"
     replaced_by: str | None = None
     waiting_on: str | None = None
+    clashes: list[str] = field(default_factory=list)
 
 
 # ---------- the folder ----------
@@ -79,6 +80,7 @@ def create(project):
     if home.exists():
         raise BreakroomError(f"There's already a .breakroom folder in {project}.")
     shutil.copytree(Path(__file__).parent / "example", home)
+    (home / ".gitignore").write_text("# These are only true on one computer.\nrun.json*\nsessions/\n", encoding="utf-8")
     return home
 
 
@@ -171,6 +173,11 @@ def _read_post(path):
                 facts.get("replaces"), facts.get("pinned") == "yes")
 
 
+def _ignored(path):
+    """Files that Macs and Windows add to folders by themselves."""
+    return path.name.startswith(".") or path.name.lower() == "desktop.ini"
+
+
 def _read_thread(folder):
     thread = Thread(folder.name, title=folder.name)
     where = f"threads/{folder.name}"
@@ -180,7 +187,7 @@ def _read_thread(folder):
     except ValueError as error:
         thread.problems.append(Problem(f"{where}/thread.txt", str(error)))
     # Anything else in here might be a post that got renamed, so it's named and not ignored.
-    paths = sorted(p for p in folder.glob("*") if p.name != "thread.txt" and not p.name.startswith(".")
+    paths = sorted(p for p in folder.glob("*") if p.name != "thread.txt" and not _ignored(p)
                    and not p.name.endswith(".tmp"))
     for path in paths:
         try:
@@ -216,24 +223,59 @@ def _waiting_on(posts):
     return None
 
 
+def _unanswered(posts):
+    """What the Owner wrote since an agent last posted. Pinned posts don't need an answer."""
+    since = max((n + 1 for n, p in enumerate(posts) if p.role != OWNER), default=0)
+    return [p for p in posts[since:] if not p.pinned]
+
+
+def _pins(thread):
+    """The Owner's pinned posts that still count. A pin comes down when its thread is closed after it, or replaced."""
+    if thread.status == "replaced":
+        return []
+    closed = max((n for n, p in enumerate(thread.posts) if p.type in CLOSING), default=0)
+    return [p for p in thread.posts[closed:] if p.pinned and p.role == OWNER]
+
+
+def _decisions(thread):
+    return [p for p in thread.posts if p.type == "decision"]
+
+
 def _work_out_status(threads):
     """Fills in the status of every thread. It's never saved, so it can't get out of date."""
-    replaced = {}
+    replacing = {}
     for thread in threads.values():
-        for post in thread.posts:
-            if post.type == "decision" and post.replaces and post.replaces != thread.name:
-                replaced[post.replaces] = max(replaced.get(post.replaces, (post.time, "")), (post.time, thread.name))
+        for post in _decisions(thread):
+            if post.replaces and post.replaces != thread.name:
+                replacing.setdefault(post.replaces, []).append((post.time, thread.name))
     for thread in threads.values():
         newest, seen = thread.name, {thread.name}
-        while newest in replaced and replaced[newest][1] not in seen:
-            newest = replaced[newest][1]
+        while newest in replacing and max(replacing[newest])[1] not in seen:
+            newest = max(replacing[newest])[1]
             seen.add(newest)
-        if newest != thread.name:
+        closed = any(post.type in CLOSING for post in thread.posts)
+        # An open thread can't be replaced, so a reply only has to read its own thread. If one of its files is
+        # damaged, that might be the decision, so then it can.
+        if newest != thread.name and (closed or thread.problems):
             thread.status, thread.replaced_by = "replaced", newest
-        elif any(post.type in CLOSING for post in thread.posts):
+        elif closed:
             thread.status = "closed"
         else:
             thread.waiting_on = _waiting_on(thread.posts)
+    _find_clashes(threads, replacing)
+
+
+def _find_clashes(threads, replacing):
+    """There are no locks, so two agents can decide at the same moment. Both decisions count until one is replaced."""
+    for thread in threads.values():
+        count = len(_decisions(thread))
+        if thread.status == "closed" and count > 1:
+            thread.clashes.append(f"It has {count} decisions, because agents decided at the same time.")
+    for old, by in replacing.items():
+        current = sorted({name for _, name in by if threads[name].status == "closed"})
+        for name in current if len(current) > 1 else ():
+            others = " and ".join(other for other in current if other != name)
+            threads[name].clashes.append(f"{others} replaced {old} too, so both count.")
 
 
 # ---------- writing ----------
@@ -259,18 +301,22 @@ def _save(path, text):
     if path.exists():
         temp.unlink()
         return False
-    _rename(temp, path)
+    _retry(os.rename, temp, path)
     return True
 
 
-def _rename(old, new):
+def _retry(action, *args):
     """Windows can refuse for a moment while a virus scanner has the file open, so this tries for about 5 seconds."""
     for tries in range(9):
         try:
-            return os.rename(old, new)
+            return action(*args)
         except PermissionError:
             time.sleep(0.01 * 2 ** tries)
-    os.rename(old, new)
+    return action(*args)
+
+
+def _newest_first(threads):
+    return sorted(threads, key=lambda t: t.posts[-1].time.timestamp() if t.posts else 0, reverse=True)
 
 
 class Forum:
@@ -304,6 +350,31 @@ class Forum:
         except (ValueError, KeyError, TypeError, AttributeError):
             raise BreakroomError('run.json has a problem. It should look like {"name": "the run"}.') from None
 
+    def start_run(self, name):
+        """Names the run that new posts belong to. A name only works once, so two runs can't get mixed up."""
+        name = _one_line(name)
+        if not name or len(name) > LONGEST_TITLE:
+            raise BreakroomError(f"The run's name needs 1 to {LONGEST_TITLE} characters. This one has {len(name)}.")
+        if current := self.run():
+            raise BreakroomError(f"The run {current!r} is still open. End it first.")
+        if any(post.run == name for thread in self.threads() for post in thread.posts):
+            raise BreakroomError(f"There was already a run called {name!r}. Pick a new name.")
+        if not _save(self.home / "run.json", _encode(json.dumps({"name": name}))):
+            raise BreakroomError("Another run is starting right now. If none is, a start stopped halfway, so delete "
+                                 f"run.json and run.json.tmp in {self.home}.")
+        return name
+
+    def end_run(self):
+        """Ends the run, and returns its name. It clears a broken run.json too, because that stops every post."""
+        if not (self.home / "run.json").exists():
+            raise BreakroomError("There's no run open.")
+        try:
+            name = self.run()
+        except BreakroomError:
+            name = None
+        _retry(os.unlink, self.home / "run.json")
+        return name
+
     def _toml(self, name):
         try:
             return tomllib.loads(_read(self.home / name))
@@ -322,11 +393,58 @@ class Forum:
         return list(found.values())
 
     def thread(self, name):
-        """One thread. The others get read too, because one of them might replace it."""
-        for thread in self.threads():
-            if thread.name == name:
+        """One thread. The others only get read if one of them might replace it."""
+        if THREAD_NAME.fullmatch(name) and (self.folder / name).is_dir():
+            thread = _read_thread(self.folder / name)
+            _work_out_status({name: thread})
+            if thread.status == "open" and not thread.problems:
                 return thread
+        return self.read(name)["thread"]
+
+    # Each of these also names the skipped files, because a newer decision might be in one of them.
+
+    def read(self, name):
+        threads = self.threads()
+        for thread in threads:
+            if thread.name == name:
+                return {"thread": thread, "skipped": self.skipped(threads)}
         raise BreakroomError(f"There's no thread called {name!r}.")
+
+    def search(self, words):
+        """Threads with every one of these words in the title or a post. The replaced ones come last."""
+        wanted, threads = words.casefold().split(), self.threads()
+        if not wanted:
+            raise BreakroomError("Say what to look for.")
+        found = []
+        for thread in _newest_first(threads):
+            text = "\n".join([thread.title, *(post.text for post in thread.posts)]).casefold()
+            if all(word in text for word in wanted):
+                found.append(thread)
+        return {"threads": sorted(found, key=lambda t: t.status == "replaced"), "skipped": self.skipped(threads)}
+
+    def summary(self):
+        """What someone new needs first. Pins and unanswered messages are pairs of a thread and a post."""
+        threads = self.threads()
+        newest = _newest_first(threads)
+        opened = [t for t in newest if t.status == "open"]
+        decisions = [t for t in newest if t.status == "closed" and _decisions(t)]
+        return {
+            "pinned": [(t, post) for t in newest for post in _pins(t)],
+            "unanswered": self.inbox(newest),
+            "waiting_on_owner": [t for t in opened if t.waiting_on == OWNER],
+            "open": [t for t in opened if not t.waiting_on and t.posts and t.posts[0].type != "chat"],
+            "decisions": sorted(decisions, key=lambda t: not t.clashes),
+            "skipped": self.skipped(threads),
+        }
+
+    def inbox(self, threads=None):
+        """What the Owner wrote that no agent has answered yet, as pairs of a thread and a post."""
+        threads = _newest_first(self.threads()) if threads is None else threads
+        return [(t, post) for t in threads if t.waiting_on not in (None, OWNER) for post in _unanswered(t.posts)]
+
+    def skipped(self, threads):
+        """Every file that couldn't be read, and anything else that isn't where a post should be."""
+        return [problem for thread in threads for problem in thread.problems] + self._strays(threads)
 
     # ---------- posting ----------
 
@@ -339,6 +457,8 @@ class Forum:
             raise BreakroomError(f"A thread can't start with {type!r}. Pick from: {', '.join(TYPES)}.")
         if type == "chat" and section != WATERCOOLER:
             raise BreakroomError(f"chat only goes in the {WATERCOOLER} section.")
+        if type == "chat":
+            self._one_chat(role)
         if not title or len(title) > LONGEST_TITLE:
             raise BreakroomError(f"The title needs 1 to {LONGEST_TITLE} characters. This one has {len(title)}.")
         if role == OWNER and not to and not pinned:
@@ -360,8 +480,16 @@ class Forum:
             temp.rmdir()
         _save(temp / "thread.txt", top)
         _save(temp / _post_name(role, when), post)
-        _rename(temp, folder)
+        _retry(os.rename, temp, folder)
         return folder.name
+
+    def _one_chat(self, role):
+        run = self.run()
+        if not run:
+            raise BreakroomError("chat is once per run, and there's no run open.")
+        if any(post.type == "chat" and post.role == role and post.run == run
+               for thread in self.threads() for post in thread.posts):
+            raise BreakroomError(f"{role} already used its one chat for the run {run!r}.")
 
     def reply(self, role, thread, message, to=None, pinned=False):
         """Each of these three adds a post to an open thread, and returns the post's file name."""
@@ -374,20 +502,19 @@ class Forum:
         return self._add(role, thread, "close", reason)
 
     def _add(self, role, name, type, message, to=None, replaces=None, pinned=False):
-        org, threads = self.org(), {t.name: t for t in self.threads()}
-        for wanted in (name, replaces):
-            if wanted is not None and wanted not in threads:
-                raise BreakroomError(f"There's no thread called {wanted!r}.")
-        thread = threads[name]
+        org, thread = self.org(), self.thread(name)
         if thread.status == "replaced":
             raise BreakroomError(f"That thread was replaced by {thread.replaced_by}. Read that one.")
         if thread.status == "closed":
             raise BreakroomError("That thread is closed. To bring it back up, start a new one.")
         if replaces == name:
             raise BreakroomError("A thread can't replace itself.")
-        if replaces and threads[replaces].replaced_by:
-            raise BreakroomError(f"That one was already replaced by {threads[replaces].replaced_by}. "
-                                 "Read it, and replace it instead if it's wrong.")
+        old = self.thread(replaces) if replaces is not None else None
+        if old and old.replaced_by:
+            raise BreakroomError(f"{replaces} was already replaced by {old.replaced_by}. "
+                                 "Read that one, and replace it instead if it's wrong.")
+        if old and old.status == "open":
+            raise BreakroomError(f"{replaces} is still open, so there's nothing to replace. Decide or close it there.")
         if role == OWNER and type == "reply" and not to and not pinned:
             to = _asker(thread.posts)
             if not to:
@@ -446,12 +573,17 @@ class Forum:
             if thread.replaced_by and names[thread.replaced_by].replaced_by:
                 problems.append(Problem(where, "It was replaced by a thread that it also replaces, in a circle, "
                                                "so none of them count as current."))
+            problems += [Problem(where, f"{clash} To settle it, replace one with a new decision.")
+                         for clash in thread.clashes]
             for post in thread.posts:
                 for role in (post.role, post.to):
                     if org and role and role not in org["jobs"]:
                         problems.append(Problem(f"{where}/{post.file}", f"{role!r} isn't a role in org.toml."))
                 if post.replaces and post.replaces not in names:
                     problems.append(Problem(f"{where}/{post.file}", f"It replaces {post.replaces!r}, which isn't here."))
+                elif post.replaces and names[post.replaces].status == "open":
+                    problems.append(Problem(f"{where}/{post.file}", f"It replaces {post.replaces}, which is still open, "
+                                                                    "so it doesn't count."))
         return problems + self._strays(threads)
 
     def _strays(self, threads):
@@ -466,7 +598,7 @@ class Forum:
                     if time.time() - path.stat().st_mtime > 60:
                         found.append(Problem(where, "A save stopped halfway, so this was never posted. "
                                                     "Post it again if it matters, and delete this."))
-                elif not path.name.startswith(".") and not (THREAD_NAME.fullmatch(path.name) and path.is_dir()):
+                elif not _ignored(path) and not (THREAD_NAME.fullmatch(path.name) and path.is_dir()):
                     found.append(Problem(where, "It isn't a thread's folder, so it's skipped."))
             except FileNotFoundError:
                 pass  # That save just finished.

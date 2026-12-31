@@ -34,10 +34,21 @@ class Status(ForumCase):
         self.assertEqual(self.look(first), ("replaced", third, None))
         self.assertEqual(self.look(second), ("replaced", third, None))
 
-    def test_a_replaced_thread_that_was_never_decided_isnt_open(self):
-        old, new = self.start(role="chief-editor", to="owner"), self.start()
+    def test_an_open_thread_doesnt_count_as_replaced(self):
+        # The forum refuses to save this, so it only happens by hand. Reading one thread or all of them has to agree.
+        old, new = self.start(), self.start()
+        self.write(new, "20300506-130000-000-chief-editor-aaaa.md",
+                   f"type: decision\nfrom: chief-editor\ntime: 2030-05-06T13:00:00-06:00\nreplaces: {old}\n\nx\n")
+        self.assertEqual(self.look(old), ("open", None, None))
+        self.assertEqual([t.status for t in self.forum.threads() if t.name == old], ["open"])
+        self.assertIn("still open", str(self.forum.check()))
+
+    def test_a_replaced_thread_stays_replaced_when_its_own_decision_is_damaged(self):
+        old, new = self.decided(), self.start()
         self.forum.decide("chief-editor", new, "The parade.", replaces=old)
+        self.files(old)[1].write_bytes(b"")
         self.assertEqual(self.look(old), ("replaced", new, None))
+        self.refused(new, self.forum.reply, "fact-checker", old, "One more thing")
 
     def test_a_circle_doesnt_hang_and_nothing_in_it_looks_current(self):
         a, b = self.start(), self.start()
@@ -54,10 +65,41 @@ class Status(ForumCase):
         self.assertEqual((self.look(a)[0], self.look(b)[0]), ("closed", "open"))
 
     def test_a_decision_still_replaces_when_its_thread_file_is_broken(self):
-        old, new = self.start(), self.start()
+        old, new = self.decided(), self.start()
         self.forum.decide("chief-editor", new, "The parade.", replaces=old)
         (self.home / "threads" / new / "thread.txt").write_bytes(b"\xff\xfe\x00")
         self.assertEqual(self.look(old), ("replaced", new, None))
+
+    def second_decision(self, thread, replaces=""):
+        """What a second agent saves when it decides in the same moment as the first."""
+        self.write(thread, "20300506-130000-000-news-reporter-bbbb.md",
+                   "type: decision\nfrom: news-reporter\ntime: 2030-05-06T13:00:00-06:00\n"
+                   + (f"replaces: {replaces}\n" if replaces else "") + "\nThe bridge.\n")
+
+    def clashes(self):
+        return {t.name: " ".join(t.clashes) for t in self.forum.threads() if t.clashes}
+
+    def test_two_decisions_in_one_thread_clash_until_a_new_one_replaces_them(self):
+        thread, new = self.decided(), self.start()
+        self.assertEqual(self.clashes(), {})
+        self.second_decision(thread)
+        self.assertIn("2 decisions", self.clashes()[thread])
+        self.assertEqual([p.file for p in self.forum.check()], [f"threads/{thread}"])
+        self.forum.decide("chief-editor", new, "The bridge, for real.", replaces=thread)
+        self.assertEqual((self.clashes(), self.forum.check()), ({}, []))
+
+    def test_two_threads_that_replace_the_same_one_clash_until_one_is_replaced(self):
+        old, first, second, new = self.decided(), self.start(), self.start(), self.start()
+        self.forum.decide("chief-editor", first, "The parade.", replaces=old)
+        self.assertEqual(self.clashes(), {})
+        self.second_decision(second, replaces=old)
+        found = self.clashes()
+        self.assertEqual(found.keys(), {first, second})
+        self.assertIn(second, found[first])
+        self.assertIn(first, found[second])
+        self.assertEqual({p.file for p in self.forum.check()}, {f"threads/{first}", f"threads/{second}"})
+        self.forum.decide("chief-editor", new, "The parade it is.", replaces=second)
+        self.assertEqual((self.clashes(), self.forum.check()), ({}, []))
 
 
 class WaitingOn(ForumCase):

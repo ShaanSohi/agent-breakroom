@@ -1,5 +1,6 @@
 import os
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -136,9 +137,25 @@ class Rules(ForumCase):
         for type in ("reply", "close", "gossip"):
             self.refused(type, self.start, type=type)
 
+    def chat(self, role="news-reporter", section="watercooler"):
+        return self.start(type="chat", role=role, section=section)
+
     def test_chat_only_goes_in_the_watercooler(self):
-        self.refused("watercooler", self.start, type="chat")
-        self.start(type="chat", section="watercooler")
+        self.forum.start_run("may-issue")
+        self.refused("watercooler", self.chat, section="sports")
+        self.chat()
+
+    def test_chat_is_once_per_role_per_run(self):
+        self.refused("run", self.chat)
+        self.forum.start_run("may-issue")
+        self.chat()
+        self.refused("may-issue", self.chat)
+        self.chat(role="fact-checker")
+        self.start(section="watercooler")  # Only chat is limited.
+        self.forum.end_run()
+        self.refused("run", self.chat)
+        self.forum.start_run("june-issue")
+        self.chat()
 
     def test_only_leaders_message_the_owner(self):
         self.refused("leader", self.start, to="owner")
@@ -158,7 +175,7 @@ class Rules(ForumCase):
         self.refused("pin", self.start, role="chief-editor", pinned=True)
 
     def test_nobody_replies_to_a_closed_or_replaced_thread(self):
-        closed, old, new = self.start(), self.start(), self.start()
+        closed, old, new = self.start(), self.decided(), self.start()
         self.forum.close("fact-checker", closed, "Answered.")
         self.forum.decide("chief-editor", new, "The parade.", replaces=old)
         for action in (self.forum.reply, self.forum.decide, self.forum.close):
@@ -174,14 +191,81 @@ class Rules(ForumCase):
         old, middle, new = self.start(), self.start(), self.start()
         self.refused("no thread", self.forum.decide, "chief-editor", new, "x", replaces="nothing")
         self.refused("itself", self.forum.decide, "chief-editor", new, "x", replaces=new)
+        self.refused("still open", self.forum.decide, "chief-editor", new, "x", replaces=old)
         self.forum.decide("chief-editor", old, "The bridge.")
         self.forum.decide("chief-editor", middle, "The parade.", replaces=old)
         self.refused(middle, self.forum.decide, "chief-editor", new, "Neither.", replaces=old)
+
+    def test_a_closed_thread_can_be_replaced_even_with_no_decision_in_it(self):
+        old, new = self.start(), self.start()
+        self.forum.close("fact-checker", old, "It's the bridge.")
+        self.forum.decide("chief-editor", new, "The parade.", replaces=old)
+        self.assertEqual(self.forum.thread(old).replaced_by, new)
+
+    def test_a_reply_to_an_open_thread_only_reads_that_thread(self):
+        thread, other, read = self.start(), self.start(), []
+        real = core._read_thread
+        with mock.patch.object(core, "_read_thread", lambda folder: read.append(folder.name) or real(folder)):
+            self.forum.reply("fact-checker", thread, "The bridge.")
+        self.assertEqual(read, [thread])
 
     def test_a_run_name_cant_add_lines_to_a_post(self):
         (self.home / "run.json").write_text('{"name": "a\\npinned: yes"}', encoding="utf-8")
         post, = self.forum.thread(self.start()).posts
         self.assertEqual((post.run, post.pinned), ("a pinned: yes", False))
+
+
+class Runs(ForumCase):
+    def test_posts_say_which_run_they_came_from(self):
+        self.forum.start_run(" may\nissue ")
+        thread = self.start()
+        self.forum.end_run()
+        self.forum.reply("fact-checker", thread, "After the run.")
+        self.assertEqual([p.run for p in self.forum.thread(thread).posts], ["may issue", None])
+
+    def test_one_run_at_a_time(self):
+        self.refused("no run", self.forum.end_run)
+        self.forum.start_run("may-issue")
+        self.refused("may-issue", self.forum.start_run, "june-issue")
+        self.assertEqual(self.forum.end_run(), "may-issue")
+        self.assertIsNone(self.forum.run())
+
+    def test_when_two_start_at_once_only_one_gets_it(self):
+        for n in range(10):
+            started, gate = [], threading.Barrier(2)
+
+            def start(name):
+                gate.wait()
+                try:
+                    started.append(self.forum.start_run(name))
+                except core.BreakroomError:
+                    pass
+            both = [threading.Thread(target=start, args=(f"{name}-{n}",)) for name in ("first", "second")]
+            for one in both:
+                one.start()
+            for one in both:
+                one.join()
+            self.assertEqual(len(started), 1)
+            self.assertEqual(self.forum.end_run(), started[0])
+
+    def test_a_run_needs_a_name_that_no_post_has_used(self):
+        self.refused("name", self.forum.start_run, " \n ")
+        self.refused("name", self.forum.start_run, "x" * 101)
+        self.forum.start_run("may-issue")
+        self.start()
+        self.forum.end_run()
+        self.refused("already", self.forum.start_run, "may-issue")
+
+    def test_ending_a_run_clears_a_broken_file(self):
+        (self.home / "run.json").write_text("{", encoding="utf-8")
+        self.refused("run.json", self.forum.start_run, "may-issue")
+        self.forum.end_run()
+        self.forum.start_run("may-issue")
+
+    def test_run_and_sessions_stay_out_of_git(self):
+        ignored = (self.home / ".gitignore").read_text(encoding="utf-8").split()
+        self.assertIn("run.json*", ignored)
+        self.assertIn("sessions/", ignored)
 
 
 if __name__ == "__main__":

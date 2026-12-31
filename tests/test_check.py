@@ -1,15 +1,11 @@
 import json
 import os
-import subprocess
-import sys
 import time
 import unittest
-from pathlib import Path
 
 from breakroom import core
 from tests.helpers import ForumCase
 
-ROOT = Path(__file__).resolve().parent.parent
 TOP = "type: question\nfrom: news-reporter\ntime: 2030-05-06T12:30:00-06:00\n"
 
 
@@ -18,7 +14,7 @@ class Check(ForumCase):
         return {p.file: p.what for p in self.forum.check()}
 
     def test_a_healthy_forum_has_no_problems(self):
-        old, new = self.start(role="chief-editor", to="owner"), self.start()
+        old, new = self.decided(role="chief-editor", to="owner"), self.start()
         self.forum.decide("chief-editor", new, "The parade.", replaces=old)
         self.assertEqual(self.found(), {})
 
@@ -74,7 +70,9 @@ class Check(ForumCase):
         for name in (f"threads/{post.name}", "threads/20300506-1200-aaaa-not-a-folder"):
             (self.home / name).write_bytes(post.read_bytes())
             names.add(name)
-        for name in ("threads/.DS_Store", f"threads/{thread}/.DS_Store"):  # A Mac adds these by itself.
+        # Macs and Windows add these by themselves.
+        for name in ("threads/.DS_Store", f"threads/{thread}/.DS_Store", "threads/desktop.ini",
+                     f"threads/{thread}/Desktop.ini"):
             (self.home / name).write_bytes(b"")
         self.assertEqual(self.found().keys(), names)
 
@@ -122,17 +120,9 @@ class Check(ForumCase):
 
 
 class CheckCommand(ForumCase):
-    def run_check(self, *more, home=None, cwd=ROOT):
-        env = {**os.environ, "PYTHONPATH": str(ROOT)}
-        env.pop("BREAKROOM_HOME", None)
-        if home:
-            env["BREAKROOM_HOME"] = str(home)
-        return subprocess.run([sys.executable, "-m", "breakroom", "check", *more], cwd=cwd, env=env,
-                              capture_output=True, text=True, encoding="utf-8")
-
     def test_says_ok(self):
         self.start()
-        done = self.run_check(home=self.home)
+        done = self.command("check")
         self.assertEqual((done.returncode, done.stderr), (0, ""))
         self.assertIn("Threads: 1. Posts: 1.", done.stdout)
 
@@ -140,29 +130,29 @@ class CheckCommand(ForumCase):
         thread = self.start()
         for name in ("20300506-123000-000-news-reporter-aaaa.md", "日本 🎈.md"):
             self.write(thread, name, "")
-        done = self.run_check(home=self.home)
+        done = self.command("check")
         self.assertEqual((done.returncode, done.stderr), (1, ""))
         self.assertIn(f"threads/{thread}/20300506-123000-000-news-reporter-aaaa.md", done.stdout)
         self.assertNotIn("still works", done.stdout)
-        done = self.run_check("--json", home=self.home)
+        done = self.command("check", "--json")
         self.assertEqual(done.returncode, 1)
         self.assertEqual(len(json.loads(done.stdout)["problems"]), 2)
 
     def test_finds_the_folder_from_inside_the_project(self):
         inside = self.project / "a" / "b"
         inside.mkdir(parents=True)
-        self.assertEqual(self.run_check(cwd=inside).returncode, 0)
+        self.assertEqual(self.command("check", home=None, cwd=inside).returncode, 0)
 
     def test_the_setting_wins_over_the_current_folder(self):
         other = self.project / "copy"
         other.mkdir()
         core.create(other)
         (other / ".breakroom" / "org.toml").unlink()
-        self.assertEqual(self.run_check(cwd=other).returncode, 1)
-        self.assertEqual(self.run_check(home=self.home, cwd=other).returncode, 0)
+        self.assertEqual(self.command("check", home=None, cwd=other).returncode, 1)
+        self.assertEqual(self.command("check", cwd=other).returncode, 0)
 
     def test_explains_when_there_is_no_forum(self):
-        for done in (self.run_check(cwd=self.project.parent), self.run_check(home=self.project)):
+        for done in (self.command("check", home=None, cwd=self.project.parent), self.command("check", home=self.project)):
             self.assertEqual(done.returncode, 1)
             self.assertIn(".breakroom", done.stderr)
             self.assertNotIn("Traceback", done.stderr)
